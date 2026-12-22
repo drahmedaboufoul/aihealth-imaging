@@ -3,7 +3,7 @@
 //
 // The DICOM viewer captures the currently displayed frame as a PNG, base64s
 // it, and POSTs it here with an optional study_id. We forward one image to
-// Claude vision with a forced structured tool that returns RANKED findings,
+// Claude vision with one structured tool that returns RANKED findings,
 // each carrying a normalized bounding box (x,y,w,h in 0..1 of the image) so
 // the viewer can draw numbered boxes over the radiograph — the DentalX
 // "AI diagnosis" pattern, built natively.
@@ -16,10 +16,11 @@
 // .radiograph_reader; without a study_id we still return findings (the caller
 // already sees the image) but skip persistence.
 //
-// Mirrors the model / forced-tool / retry conventions of the EMR's
+// Mirrors the model / answer-tool / fallback conventions of the EMR's
 // ai-read-cbct so both AI surfaces behave identically.
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { claudeRequest, extractClaudeStructured, FALLBACK_MODEL, PRIMARY_MODEL } from "./claude.ts";
 import {
   buildLingshuMessages,
   callLingshu,
@@ -27,8 +28,6 @@ import {
   readLingshuConfig,
 } from "./lingshu.ts";
 
-const PRIMARY_MODEL = "claude-opus-4-5";
-const FALLBACK_MODEL = "claude-sonnet-4-6";
 const READER_VERSION = "1.0";
 const MAX_IMAGE_B64_CHARS = 7_000_000; // ~5 MB decoded — Anthropic per-image cap
 const DISCLAIMER =
@@ -176,30 +175,6 @@ export function normalizeResult(raw: Record<string, unknown>) {
   };
 }
 
-export function extractStructured(data: unknown): Record<string, unknown> | null {
-  const content = (data as { content?: Array<Record<string, unknown>> })?.content;
-  if (!Array.isArray(content)) return null;
-  const toolUse = content.find((b) => b?.type === "tool_use");
-  if (toolUse && typeof toolUse.input === "object" && toolUse.input !== null) {
-    return toolUse.input as Record<string, unknown>;
-  }
-  const text = content
-    .filter((b) => b?.type === "text" && typeof b.text === "string")
-    .map((b) => b.text as string)
-    .join("\n");
-  if (!text) return null;
-  const cleaned = text.replace(/```(?:json)?/gi, "");
-  const start = cleaned.indexOf("{");
-  const end = cleaned.lastIndexOf("}");
-  if (start === -1 || end <= start) return null;
-  try {
-    const parsed = JSON.parse(cleaned.slice(start, end + 1));
-    return typeof parsed === "object" && parsed !== null ? parsed : null;
-  } catch (_) {
-    return null;
-  }
-}
-
 async function callAnthropic(apiKey: string, model: string, imageB64: string, mediaType: string, studyType: string) {
   const content: Array<Record<string, unknown>> = [
     {
@@ -216,11 +191,9 @@ async function callAnthropic(apiKey: string, model: string, imageB64: string, me
     headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01", "content-type": "application/json" },
     body: JSON.stringify({
       model,
-      max_tokens: 3072,
-      system: [{ type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral" } }],
+      ...claudeRequest(model, SYSTEM_PROMPT, REPORT_TOOL.name),
       messages: [{ role: "user", content }],
       tools: [REPORT_TOOL],
-      tool_choice: { type: "tool", name: REPORT_TOOL.name },
     }),
   });
 }
@@ -287,8 +260,8 @@ serve(async (req) => {
       study = data;
     }
 
-    // Run the vision reading: primary model, fall back on non-429 error, one
-    // valid-JSON retry nudge folded into the second attempt.
+    // Run the vision reading: primary model, then the fallback on a non-429
+    // error or when the primary gave no usable reading.
     let usedModel: string;
     let structured: Record<string, unknown> | null;
     if (reader === "lingshu" && lingshu) {
@@ -314,15 +287,16 @@ serve(async (req) => {
     } else {
       let resp = await callAnthropic(ANTHROPIC_API_KEY!, PRIMARY_MODEL, image, mediaType, study_type);
       usedModel = PRIMARY_MODEL;
-      if (!resp.ok && resp.status !== 429) {
+      structured = resp.ok ? extractClaudeStructured(await resp.json(), REPORT_TOOL.name) : null;
+      if (!structured && resp.status !== 429) {
         resp = await callAnthropic(ANTHROPIC_API_KEY!, FALLBACK_MODEL, image, mediaType, study_type);
         usedModel = FALLBACK_MODEL;
+        structured = resp.ok ? extractClaudeStructured(await resp.json(), REPORT_TOOL.name) : null;
       }
       if (!resp.ok) {
         const txt = await resp.text().catch(() => "");
         return jsonResponse({ error: `Anthropic error ${resp.status}`, detail: txt.slice(0, 300) }, resp.status === 429 ? 429 : 502);
       }
-      structured = extractStructured(await resp.json());
     }
     if (!structured) return jsonResponse({ error: "Model returned no valid structured findings" }, 502);
     const analysisKey = reader === "lingshu" ? "radiograph_reader_lingshu" : "radiograph_reader";

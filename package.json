@@ -12,10 +12,10 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
-    "@cornerstonejs/core": "^4.22.4",
-    "@cornerstonejs/dicom-image-loader": "^4.22.4",
-    "@cornerstonejs/nifti-volume-loader": "^4.22.4",
-    "@cornerstonejs/tools": "^4.22.4",
+    "@cornerstonejs/core": "^5.29.8",
+    "@cornerstonejs/dicom-image-loader": "^5.29.8",
+    "@cornerstonejs/nifti-volume-loader": "^5.29.8",
+    "@cornerstonejs/tools": "^5.29.8",
     "@radix-ui/react-dialog": "^1.1.0",
     "@radix-ui/react-slider": "^1.2.0",
     "@radix-ui/react-slot": "^1.1.0",
